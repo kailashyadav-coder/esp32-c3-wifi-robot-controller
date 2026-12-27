@@ -1,0 +1,200 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <esp_wifi.h>
+
+// ---------------- Wi-Fi Hotspot Settings ----------------
+const char* ssid = "ROBOT_CONTROL";
+const char* password = "robot123";
+
+WebServer server(80);
+
+// ---------------- BTS7960 Pin Assignments ----------------
+// Left Side Motor Driver (Driver #1)
+const int L_RPWM = 0;  // GPIO0 -> Left Forward PWM
+const int L_LPWM = 1;  // GPIO1 -> Left Reverse PWM
+
+// Right Side Motor Driver (Driver #2)
+const int R_RPWM = 6;  // GPIO6 -> Right Forward PWM
+const int R_LPWM = 7;  // GPIO7 -> Right Reverse PWM
+
+// ---------------- Control & Safety Settings ----------------
+const int MOTOR_SPEED = 200;              // 0 to 255
+unsigned long lastCommand = 0;
+const unsigned long timeout = 500;        // Stop motors after 500ms without command
+
+// ---------------- Motor Control Functions ----------------
+void stopMotors() {
+  analogWrite(L_RPWM, 0);
+  analogWrite(L_LPWM, 0);
+  analogWrite(R_RPWM, 0);
+  analogWrite(R_LPWM, 0);
+}
+
+void moveForward() {
+  analogWrite(L_RPWM, MOTOR_SPEED);
+  analogWrite(L_LPWM, 0);
+  analogWrite(R_RPWM, MOTOR_SPEED);
+  analogWrite(R_LPWM, 0);
+}
+
+void moveBackward() {
+  analogWrite(L_RPWM, 0);
+  analogWrite(L_LPWM, MOTOR_SPEED);
+  analogWrite(R_RPWM, 0);
+  analogWrite(R_LPWM, MOTOR_SPEED);
+}
+
+void turnLeft() {
+  analogWrite(L_RPWM, 0);
+  analogWrite(L_LPWM, MOTOR_SPEED);
+  analogWrite(R_RPWM, MOTOR_SPEED);
+  analogWrite(R_LPWM, 0);
+}
+
+void turnRight() {
+  analogWrite(L_RPWM, MOTOR_SPEED);
+  analogWrite(L_LPWM, 0);
+  analogWrite(R_RPWM, 0);
+  analogWrite(R_LPWM, MOTOR_SPEED);
+}
+
+void moveRobot(String d) {
+  lastCommand = millis();
+
+  if (d == "F") {
+    moveForward();
+  } else if (d == "B") {
+    moveBackward();
+  } else if (d == "L") {
+    turnLeft();
+  } else if (d == "R") {
+    turnRight();
+  } else {
+    stopMotors();
+  }
+}
+
+// ---------------- Web Interface (HTML + JS) ----------------
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>ESP32-C3 Robot Controller</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      text-align: center;
+      background-color: #121212;
+      color: #ffffff;
+      margin: 0;
+      padding: 20px;
+      user-select: none;
+    }
+    h2 { margin-bottom: 24px; }
+    .grid {
+      display: grid;
+      grid-template-columns: 100px 100px 100px;
+      grid-gap: 14px;
+      justify-content: center;
+    }
+    button {
+      width: 100px;
+      height: 80px;
+      font-size: 18px;
+      font-weight: bold;
+      border: none;
+      border-radius: 12px;
+      background-color: #1f8ef1;
+      color: white;
+      touch-action: none;
+    }
+    button:active { background-color: #0d5ca8; }
+    .stop { background-color: #e53935; }
+  </style>
+</head>
+<body>
+  <h2>ROBOT_CONTROL</h2>
+  <div class="grid">
+    <div></div>
+    <button onpointerdown="start('F')" onpointerup="stop()" onpointerleave="stop()" onpointercancel="stop()">UP</button>
+    <div></div>
+
+    <button onpointerdown="start('L')" onpointerup="stop()" onpointerleave="stop()" onpointercancel="stop()">LEFT</button>
+    <button class="stop" onclick="stop()">STOP</button>
+    <button onpointerdown="start('R')" onpointerup="stop()" onpointerleave="stop()" onpointercancel="stop()">RIGHT</button>
+
+    <div></div>
+    <button onpointerdown="start('B')" onpointerup="stop()" onpointerleave="stop()" onpointercancel="stop()">DOWN</button>
+    <div></div>
+  </div>
+
+  <script>
+    let holdTimer = null;
+
+    function go(d) {
+      fetch('/cmd?d=' + d);
+    }
+
+    function start(d) {
+      stop();
+      go(d);
+      // Re-send command every 200ms while held so the 500ms failsafe stays active
+      holdTimer = setInterval(() => go(d), 200);
+    }
+
+    function stop() {
+      if (holdTimer) {
+        clearInterval(holdTimer);
+        holdTimer = null;
+      }
+      go('S');
+    }
+  </script>
+</body>
+</html>
+)rawliteral";
+
+// ---------------- Setup & Loop ----------------
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize motor pins LOW immediately
+  pinMode(L_RPWM, OUTPUT);
+  pinMode(L_LPWM, OUTPUT);
+  pinMode(R_RPWM, OUTPUT);
+  pinMode(R_LPWM, OUTPUT);
+  stopMotors();
+
+  // Start Wi-Fi Access Point
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid, password);
+
+  // Lower TX power slightly to reduce ESP32-C3 Super Mini heat
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+
+  // Web routes
+  server.on("/", []() {
+    server.send(200, "text/html", index_html);
+  });
+
+  server.on("/cmd", []() {
+    String d = server.arg("d");
+    moveRobot(d);
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.begin();
+
+  Serial.println("Robot WiFi Started");
+  Serial.println(WiFi.softAPIP());
+}
+
+void loop() {
+  server.handleClient();
+
+  // Failsafe: stop motors if connection drops or no command received
+  if (millis() - lastCommand > timeout) {
+    stopMotors();
+  }
+}
